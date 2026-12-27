@@ -70,7 +70,7 @@ from cohere_compass.models.synchronizers import (
     TreeRequest,
     UpsertSynchronizerRequest,
 )
-from tests.utils import SyncifiedCompassAsyncClient
+from tests.utils import SyncifiedCompassAsyncClient, create_test_doc
 
 HTTPMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
@@ -357,6 +357,52 @@ def test_insert_doc_with_tuple_does_not_throw_attribute_error(client: CompassCli
         )
     except AttributeError as e:
         pytest.fail(f"Unexpected exception: {e}")
+
+
+@respx.mock(assert_all_mocked=True)
+def test_insert_docs_skip_first_n_docs_counts_documents_not_request_blocks(
+    client: CompassClient, respx_mock: MockRouter
+):
+    # Regression: skip_first_n_docs used to count partitioned request blocks, so
+    # skipping 100 docs at 100 chunks/request skipped 100 blocks (all 300 docs
+    # here) instead of the first 100 documents.
+    route = respx_mock.put("http://test.com/v1/indexes/test_index/documents").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    client.insert_docs(
+        index_name="test_index",
+        docs=[create_test_doc(f"doc{i}") for i in range(300)],
+        max_chunks_per_request=100,
+        skip_first_n_docs=100,
+        num_jobs=1,
+    )
+
+    sent_ids = [
+        document["document_id"] for call in route.calls for document in json.loads(call.request.content)["documents"]
+    ]
+    assert sorted(sent_ids, key=lambda doc_id: int(doc_id.removeprefix("doc"))) == [f"doc{i}" for i in range(100, 300)]
+
+
+@respx.mock(assert_all_mocked=True)
+def test_insert_docs_skip_first_n_docs_skips_whole_multi_chunk_documents(client: CompassClient, respx_mock: MockRouter):
+    # Each document counts once towards the skip however many chunks it has,
+    # and a skipped multi-chunk document is skipped whole, never split.
+    route = respx_mock.put("http://test.com/v1/indexes/test_index/documents").mock(
+        return_value=httpx.Response(200, json={})
+    )
+
+    client.insert_docs(
+        index_name="test_index",
+        docs=[create_test_doc(f"doc{i}", num_chunks=3) for i in range(5)],
+        max_chunks_per_request=5,
+        skip_first_n_docs=2,
+        num_jobs=1,
+    )
+
+    sent = [document for call in route.calls for document in json.loads(call.request.content)["documents"]]
+    assert sorted(document["document_id"] for document in sent) == ["doc2", "doc3", "doc4"]
+    assert all(len(document["chunks"]) == 3 for document in sent)
 
 
 @mock_endpoint(

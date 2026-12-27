@@ -1482,7 +1482,8 @@ class CompassAsyncClient:
         :param errors_sliding_window_size: the size of the sliding window to keep track
             of errors
         :param skip_first_n_docs: number of docs to skip indexing. Useful when insertion
-            failed after N documents
+            failed after N documents. Counted per document in ``docs``, not per
+            request block or chunk.
         :param num_jobs: the number of parallel jobs to use
         :param authorized_groups: the groups that are authorized to access the
             documents. These groups should exist in RBAC. None passed will make the
@@ -1561,7 +1562,19 @@ class CompassAsyncClient:
                 for doc in docs:
                     yield doc
 
-        requests_iter = partition_documents_async(docs_async_iter(), max_chunks_per_request)
+        async def docs_after_skip():
+            # Skip documents before partitioning: skip_first_n_docs counts
+            # documents, not the request blocks partition_documents_async yields
+            # (a block can hold many documents, and a multi-chunk document must
+            # be skipped whole).
+            skipped = 0
+            async for doc in docs_async_iter():
+                if skipped < max(0, skip_first_n_docs):
+                    skipped += 1
+                    continue
+                yield doc
+
+        requests_iter = partition_documents_async(docs_after_skip(), max_chunks_per_request)
 
         try:
             num_jobs = num_jobs or os.cpu_count()
@@ -1572,7 +1585,6 @@ class CompassAsyncClient:
                     i,
                 )
                 async for i, (request_block, previous_errors) in async_enumerate(requests_iter, 1)
-                if i > skip_first_n_docs
             )
             await async_apply(put_request, args, num_jobs)
         except CompassMaxErrorRateExceeded as e:

@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from datetime import timedelta
+from itertools import islice
 from statistics import mean
 from types import TracebackType
 from typing import Any, Literal
@@ -1680,7 +1681,8 @@ class CompassClient:
         :param max_error_rate: Maximum error rate allowed before stopping insertion.
         :param errors_sliding_window_size: Size of the sliding window to track errors.
         :param skip_first_n_docs: Number of docs to skip indexing (useful for resuming
-            failed insertions).
+            failed insertions). Counted per document in ``docs``, not per request
+            block or chunk.
         :param num_jobs: Number of parallel jobs to use for insertion.
         :param authorized_groups: Groups authorized to access the documents (None makes
             documents public).
@@ -1758,7 +1760,13 @@ class CompassClient:
         )  # Keep track of the results of the last N API calls
         num_succeeded = 0
         errors: list[dict[str, str]] = []
-        requests_iter = partition_documents(docs, max_chunks_per_request)
+        # Skip documents before partitioning: skip_first_n_docs counts documents,
+        # not the request blocks partition_documents yields (a block can hold many
+        # documents, and a multi-chunk document must be skipped whole).
+        requests_iter = partition_documents(
+            islice(docs, max(0, skip_first_n_docs), None),
+            max_chunks_per_request,
+        )
 
         try:
             num_jobs = num_jobs or os.cpu_count()
@@ -1769,7 +1777,6 @@ class CompassClient:
                     num_doc=i,
                 )
                 for i, (request_block, previous_errors) in enumerate(requests_iter, 1)
-                if i > skip_first_n_docs
             )
         except CompassMaxErrorRateExceeded as e:
             logger.error(e.message)
