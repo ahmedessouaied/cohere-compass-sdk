@@ -1733,6 +1733,7 @@ class CompassClient:
                     timeout=timeout,
                 )
                 num_succeeded += len(compass_docs)
+                error_window.append(None)
             except CompassError as e:
                 error = str(e)
                 for doc in compass_docs:
@@ -1745,7 +1746,11 @@ class CompassClient:
                 # insertion process
                 error_window.append(error)
 
-            error_rate = mean([1 if x else 0 for x in error_window]) if len(error_window) == error_window.maxlen else 0
+            error_rate = (
+                mean([1 if x else 0 for x in error_window])
+                if error_window.maxlen and len(error_window) == error_window.maxlen
+                else 0
+            )
             if error_rate > max_error_rate:
                 raise CompassMaxErrorRateExceeded(
                     f"[Thread {threading.get_native_id()}] {error_rate * 100}% of "

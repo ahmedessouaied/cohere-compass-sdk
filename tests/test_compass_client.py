@@ -19,6 +19,7 @@ from cohere_compass.exceptions import (
     CompassAuthError,
     CompassClientError,
     CompassError,
+    CompassInsertionError,
     CompassServerError,
     CompassTimeoutError,
 )
@@ -70,7 +71,7 @@ from cohere_compass.models.synchronizers import (
     TreeRequest,
     UpsertSynchronizerRequest,
 )
-from tests.utils import SyncifiedCompassAsyncClient
+from tests.utils import SyncifiedCompassAsyncClient, create_test_doc
 
 HTTPMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]
 
@@ -357,6 +358,88 @@ def test_insert_doc_with_tuple_does_not_throw_attribute_error(client: CompassCli
         )
     except AttributeError as e:
         pytest.fail(f"Unexpected exception: {e}")
+
+
+@respx.mock(assert_all_mocked=True)
+def test_insert_docs_sparse_failures_do_not_trip_error_rate(client: CompassClient, respx_mock: MockRouter):
+    # Regression: the sliding window must hold the results of the last N API
+    # calls, not the last N failures. With a failure every 10th call (~90%
+    # success) and a window of 10, the error rate in any window is 10%, so
+    # insertion must attempt every document even though more than 10 failures
+    # occur in total. Previously successes were not recorded, so the 10th
+    # cumulative failure filled the window and aborted insertion.
+    calls = {"n": 0}
+
+    def side_effect(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] % 10 == 0:
+            return httpx.Response(400, json={"error": "boom"})
+        return httpx.Response(200, json={"documents": [], "merge_groups_on_conflict": False})
+
+    route = respx_mock.put("http://test.com/v1/indexes/test_index/documents").mock(side_effect=side_effect)
+
+    docs = [create_test_doc(f"doc{i}") for i in range(301)]
+    with pytest.raises(CompassInsertionError):
+        client.insert_docs(
+            index_name="test_index",
+            docs=docs,
+            max_chunks_per_request=1,
+            max_error_rate=0.5,
+            errors_sliding_window_size=10,
+            num_jobs=1,
+        )
+
+    attempted = {doc["document_id"] for call in route.calls for doc in json.loads(call.request.content)["documents"]}
+    assert attempted == {f"doc{i}" for i in range(301)}
+
+
+@respx.mock(assert_all_mocked=True)
+def test_insert_docs_dense_failures_still_trip_error_rate(sync_client: CompassClient, respx_mock: MockRouter):
+    # When every call in the window fails, insertion still stops early
+    # instead of attempting all documents. Sync only: the async client's
+    # queued tasks are not cancelled when the error rate trips, so it may
+    # attempt every document regardless.
+    route = respx_mock.put("http://test.com/v1/indexes/test_index/documents").mock(
+        return_value=httpx.Response(400, json={"error": "boom"})
+    )
+
+    docs = [create_test_doc(f"doc{i}") for i in range(20)]
+    with pytest.raises(CompassInsertionError):
+        sync_client.insert_docs(
+            index_name="test_index",
+            docs=docs,
+            max_chunks_per_request=1,
+            max_error_rate=0.5,
+            errors_sliding_window_size=10,
+            num_jobs=1,
+        )
+
+    # Aborts once the window of 10 is full of failures.
+    attempted = {doc["document_id"] for call in route.calls for doc in json.loads(call.request.content)["documents"]}
+    assert route.call_count >= 10
+    assert len(attempted) < 20
+
+
+@respx.mock(assert_all_mocked=True)
+def test_insert_docs_zero_error_window_size(client: CompassClient, respx_mock: MockRouter):
+    # A window size of 0 disables the error-rate check (like None) instead
+    # of raising ZeroDivisionError from averaging an empty window.
+    route = respx_mock.put("http://test.com/v1/indexes/test_index/documents").mock(
+        return_value=httpx.Response(400, json={"error": "boom"})
+    )
+
+    docs = [create_test_doc(f"doc{i}") for i in range(5)]
+    with pytest.raises(CompassInsertionError):
+        client.insert_docs(
+            index_name="test_index",
+            docs=docs,
+            max_chunks_per_request=1,
+            errors_sliding_window_size=0,
+            num_jobs=1,
+        )
+
+    attempted = {doc["document_id"] for call in route.calls for doc in json.loads(call.request.content)["documents"]}
+    assert attempted == {f"doc{i}" for i in range(5)}
 
 
 @mock_endpoint(
